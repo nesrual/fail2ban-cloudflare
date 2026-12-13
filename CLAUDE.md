@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Glue that makes [Fail2ban](https://www.fail2ban.org/) ban/unban IPs at the
 Cloudflare edge (Cloudflare API V4, IP Access Rules) instead of only at the local
 firewall. Deployed by copying its files into a Fail2ban install — there is no
-build, package, or automated test suite. Handles IPv4 and IPv6.
+build or package. A dependency-free test suite in `test/` runs in CI. Handles
+IPv4 and IPv6.
 
 ## Architecture — the ban/unban flow
 
@@ -33,9 +34,10 @@ Four files chain together through Fail2ban's filter/action model:
      /32,/48,/64 for v6). Values are normalized through `IPAddr` so ban and unban
      send an identical string.
    - `ban`: POSTs a `block` access rule. Treats a "duplicate rule" error as success.
-   - `unban`: **GETs rules filtered by `configuration.value=<ip>` and deletes by
-     the returned id.** There is NO local state file — unban discovers the rule id
-     from Cloudflare. (The old `cb_ban.txt` approach is gone; do not reintroduce it.)
+   - `unban`: **GETs `block` rules filtered by `configuration.target` and
+     `configuration.value`, then deletes each returned id.** There is NO local
+     state file — unban discovers the rule id from Cloudflare. (The old
+     `cb_ban.txt` approach is gone; do not reintroduce it.)
    - Exits non-zero with a message on any real error (so Fail2ban sees failures);
      retries 429/5xx with exponential backoff.
 
@@ -75,8 +77,8 @@ required without executing — keep it when refactoring. CI runs the suite acros
 Ruby versions via `.github/workflows/test.yml`.
 
 End-to-end still needs a real (or throwaway) Cloudflare zone; ban then unban an IP
-and confirm the rule appears/disappears under Security → WAF → Tools → IP Access
-Rules.
+and confirm the rule appears and disappears under Security → Security rules →
+IP access rules.
 
 ## Deployment gotchas (see README for detail)
 

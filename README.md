@@ -2,9 +2,9 @@
 
 Block abusive clients at **Cloudflare's edge** using [Fail2ban](https://www.fail2ban.org/),
 instead of only at your own firewall. When a client trips a Fail2ban jail, this
-project adds a Cloudflare **IP Access Rule** so the client is challenged/blocked
-by Cloudflare before it ever reaches your server — and removes the rule again
-when the ban expires.
+project adds a Cloudflare **IP Access Rule** (`mode: block`) so Cloudflare
+rejects that client before the request reaches your server — and removes the
+rule again when the ban expires.
 
 It ships with a filter for [Roboo](https://github.com/yuri-gushin/Roboo) (an
 Nginx HTTP-flood challenge layer), but the Cloudflare action works with **any**
@@ -37,26 +37,18 @@ Fail2ban jail. **IPv4 and IPv6 are both supported.**
 
 ## How it works
 
-The moving parts form a pipeline. Each stage hands off to the next:
+A ban is a loop. The request is still logged on your server, Fail2ban decides,
+and Cloudflare enforces it. **Roboo** is what challenges the client. The access
+rule this project creates is `mode: block`: Cloudflare rejects that IP at the
+edge and does not challenge it.
 
-```
-                      ┌──────────────────────────────────────────────┐
-   attacker           │                  your server                 │
-   ───────►  Cloudflare edge  ───────►  Nginx + Roboo                 │
-             (challenge/block)          │   │                        │
-                    ▲                   │   └─ writes challenged.log ─┼──┐
-                    │                   └────────────────────────────┘  │
-                    │                                                    ▼
-                    │                              Fail2ban  ◄── nginx-roboo.conf (filter)
-                    │                                 │          counts challenge lines per IP
-                    │                                 │          maxretry reached → ban
-                    │                                 ▼
-                    │                          cloudflare.conf (action)
-                    │                                 │  runs: ruby cloudflare_api_manager.rb ban <ip>
-                    │                                 ▼
-                    └───────  Cloudflare API V4  ◄── cloudflare_api_manager.rb
-                              (IP Access Rules)       adds/removes the block rule
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/ban-flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/ban-flow-light.svg">
+  <img alt="Ban flow. An attacker request is proxied by the Cloudflare edge to Nginx and Roboo. Verified clients reach the app. Nginx writes each challenge to challenged.log. Fail2ban matches the client IP with nginx-roboo.conf and, past maxretry, cloudflare.conf runs cloudflare_api_manager.rb ban or unban. The script reads cloudflare.env, chooses target ip, ip6, or ip_range, and calls the Cloudflare API to create or delete a block IP Access Rule. The edge then blocks that client." src="docs/ban-flow-light.svg" width="960">
+</picture>
+
+The same path, in words:
 
 1. **Nginx + Roboo** present a JavaScript challenge to clients. A client that
    solves it is proxied to your app; one that keeps getting challenged is,
@@ -74,14 +66,16 @@ The moving parts form a pipeline. Each stage hands off to the next:
    when `bantime` expires) it runs the same script with `unban <ip>`.
 
 4. The **manager script** calls the **Cloudflare API V4** to create a `block`
-   IP Access Rule for that address (or delete it on unban). From then on
-   Cloudflare handles the client at the edge, taking the load off your server.
+   IP Access Rule for that address, or to delete each matching rule on unban.
+   From then on Cloudflare rejects the client at the edge, taking the load off
+   your server.
 
 ### Banning and unbanning are stateless
 
 The script keeps **no local database of bans**. On `ban` it creates a rule; on
-`unban` it asks Cloudflare *"which block rule matches this IP?"* (a filtered
-`GET`) and deletes the one it finds. This means:
+`unban` it asks Cloudflare for every `block` rule whose target and value match
+this address (a filtered `GET` on `mode`, `configuration.target`, and
+`configuration.value`) and deletes each one it finds. This means:
 
 - Nothing to corrupt, lock, or grow without bound.
 - You can `unban` an IP that was banned by a different machine or by hand in the
@@ -319,9 +313,11 @@ ruby /usr/local/bin/cloudflare_api_manager.rb ban 2001:db8::1
 ruby /usr/local/bin/cloudflare_api_manager.rb unban 203.0.113.10
 ```
 
-Confirm in the dashboard under **Security → WAF → Tools → IP Access Rules** that
-the rule appears and then disappears. On any failure the script prints a message
-and exits non-zero, so Fail2ban records the problem in its log.
+Confirm in the dashboard under **Security → Security rules → IP access rules**
+that the rule appears and then disappears. That entry shows up once a rule
+exists; before the first one, use **Create rule → IP access rules** on the same
+page. On any failure the script prints a message and exits non-zero, so Fail2ban
+records the problem in its log.
 
 Then reload Fail2ban and watch it:
 
@@ -417,7 +413,7 @@ When Nginx sits behind Cloudflare, be careful not to ban Cloudflare's edge:
 | Fail2ban bans nothing | `challenged.log` isn't filling (the `access_log` line is missing from the Roboo `location`), or `maxretry` is too high for your traffic. Test with `fail2ban-regex /var/log/nginx/challenged.log /etc/fail2ban/filter.d/nginx-roboo.conf`. |
 | Cloudflare's own IPs get banned | Real-IP not configured — see [Whitelisting Cloudflare's own IPs](#whitelisting-cloudflares-own-ips). |
 | Ban works by hand but not from Fail2ban | The `/path/to` placeholders in `cloudflare.conf` are wrong, or the Fail2ban user can't read the env file / execute the script. Check `/var/log/fail2ban.log`. |
-| `429 Too Many Requests` in output | You hit Cloudflare's API limit (~1,200 requests / 5 min per user). The script retries with backoff; if it persists, reduce ban churn or use a WAF IP List (see below). |
+| `429 Too Many Requests` in output | You hit Cloudflare's API limit (1,200 requests / 5 minutes per user). The script retries with backoff; if it persists, reduce ban churn or use a WAF IP List (see below). |
 
 Handy commands:
 
